@@ -21,7 +21,6 @@
 #include "Process.h"
 #include "Config.h"
 
-
 std::queue<std::shared_ptr<Process>> readyQueue; // FCFS
 std::mutex queueMutex;
 
@@ -38,8 +37,8 @@ std::condition_variable queueCV;                   // wakes up the workers; will
 std::map<std::string, std::ofstream> processFiles; // one file per process
 std::mutex fileMutex;
 
-std::map<std::string, std::shared_ptr<Process>> allProcesses; //MODIFIED
-std::mutex allProcessesMutex; 
+std::map<std::string, std::shared_ptr<Process>> allProcesses; // MODIFIED
+std::mutex allProcessesMutex;
 
 std::atomic<bool> emulatorRunning{true}; // set to false on exit
 
@@ -103,7 +102,7 @@ std::thread cpuTickThreadHandle;
 
 void writePrintRecord(std::shared_ptr<Process> process, int core, const std::string &msg)
 {
-    /*std::string line = "(" + getTimestamp() + ") Core:" + std::to_string(core) + " \"" + msg + "\"";
+    std::string line = "(" + getTimestamp() + ") Core:" + std::to_string(core) + " \"" + msg + "\"";
 
     {
         std::lock_guard<std::mutex> lock(process->logsMutex);
@@ -125,8 +124,8 @@ void writePrintRecord(std::shared_ptr<Process> process, int core, const std::str
         it = processFiles.emplace(process->id, std::move(f)).first;
     }
 
-    it->second << line << "\n" << std::flush;
-    */
+    it->second << line << "\n"
+               << std::flush;
 }
 
 // declaration for executeInstructionList
@@ -218,13 +217,52 @@ bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attr
         }
         break;
     }
+    case Instruction::READ:
+    {
+        uint32_t addr = 0;
+        if (!process->parseHexAddress(instruction.var2, addr) || !process->isValidAddress(addr))
+        {
+            process->hasAccessViolation = true;
+            process->violationTime = getTimestamp();
+            process->violationAddress = addr;
+            process->isFinished = true;
+            return false; // exit execution
+        }
+
+        // unint memory is 0
+        uint16_t val = 0;
+        auto it = process->memory.find(addr);
+        if (it != process->memory.end())
+        {
+            val = it->second;
+        }
+
+        // Store into var1, ignored if full
+        process->setVariable(instruction.var1, val);
+        break;
+    }
+    case Instruction::WRITE:
+    {
+        uint32_t addr = 0;
+        if (!process->parseHexAddress(instruction.var1, addr) || !process->isValidAddress(addr))
+        {
+            process->hasAccessViolation = true;
+            process->violationTime = getTimestamp();
+            process->violationAddress = addr;
+            process->isFinished = true;
+            return false;
+        }
+
+        uint16_t val = process->evaluateArgument(instruction.var2);
+        process->memory[addr] = val;
+        break;
+    }
     }
 
     process->remainingCommands--;
-    
+
     return true;
 }
-
 
 void cpuTickThread()
 {
@@ -317,7 +355,10 @@ void workerThread(int coreId)
                 if (!continueExec) // SLEEP was executed
                 {
                     yielded = true;
-                    isSleep = true;
+                    if (!currentProc->hasAccessViolation) // Only sleep if it wasnt a crash
+                    {
+                        isSleep = true;
+                    }
                     break;
                 }
 
@@ -330,12 +371,14 @@ void workerThread(int coreId)
             }
 
             // Only mark finished if the program counter actually reached the end
-            bool reallyFinished =
-                (currentProc->programCounter >= currentProc->instructions.size());
+            bool reallyFinished = currentProc->hasAccessViolation ||
+                                  (currentProc->programCounter >= currentProc->instructions.size());
 
             if (reallyFinished)
             {
                 currentProc->isFinished = true;
+                currentProc->variables.clear();
+                currentProc->memory.clear();
             }
 
             // Remove process from runningList
@@ -459,7 +502,7 @@ void schedulerThread()
     }
 }
 
-//MODIFIED
+// MODIFIED
 std::string generateSystemReport()
 {
     std::ostringstream oss;
@@ -707,10 +750,11 @@ void attachProcessScreen(std::shared_ptr<Process> process)
             // Display process information
             std::cout << "\nProcess name: " << process->id << "\n";
             std::cout << "Current instruction line: "
-                    << std::min(process->programCounter.load(),
-                                process->instructions.size()) << "\n";
+                      << std::min(process->programCounter.load(),
+                                  process->instructions.size())
+                      << "\n";
             std::cout << "Total lines of code: "
-                    << process->instructions.size() << "\n\n";
+                      << process->instructions.size() << "\n\n";
         }
         else
         {
@@ -722,10 +766,8 @@ void attachProcessScreen(std::shared_ptr<Process> process)
         std::cout << "\nFinished!\n";
 }
 
-
 int main()
 {
-    
 
     std::cout << "Welcome to CSOPESY Emulator!\n";
     std::cout << "Developers:\n Bactong, Gabrielle Joei V.\n Lee, Ashley Fiona S. \n Lobo, Shirley Marie A. \n Roldan, Beatrice C.";
@@ -764,9 +806,12 @@ int main()
         }
         else if (input == "scheduler-start")
         {
-            if (!initialized) {
+            if (!initialized)
+            {
                 std::cout << "Please run 'initialize' first.\n> ";
-            } else {
+            }
+            else
+            {
                 generatingProcesses = true;
                 nextProcessTick = cpuCycles.load() + config.batchProcessFreq;
                 std::cout << "Scheduler started.\n> ";
@@ -799,7 +844,10 @@ int main()
         {
             std::string pname = input.substr(10);
 
-            if (pname.empty()){ std::cout << "Usage: screen -s <process name>\n> ";}
+            if (pname.empty())
+            {
+                std::cout << "Usage: screen -s <process name>\n> ";
+            }
             else
             {
                 bool exists = false;
@@ -810,10 +858,13 @@ int main()
                     exists = (allProcesses.find(pname) != allProcesses.end());
                 }
 
-                if (exists){ std::cout << "Process " << pname << " already exists.\n> "; }
+                if (exists)
+                {
+                    std::cout << "Process " << pname << " already exists.\n> ";
+                }
                 else
                 {
-                    //Generate the number of instructions using config.txt
+                    // Generate the number of instructions using config.txt
                     int processNumber = ++processCounter;
 
                     std::mt19937 rng(std::random_device{}() + processNumber);
@@ -822,17 +873,17 @@ int main()
 
                     uint64_t numInstructions = insDist(rng);
 
-                    //Create the process using the name entered by the user
+                    // Create the process using the name entered by the user
                     auto instrs = generateSampleInstructions(processNumber, numInstructions);
                     auto process = std::make_shared<Process>(pname, instrs);
 
-                    //Store the process in allProcesses
+                    // Store the process in allProcesses
                     {
                         std::lock_guard<std::mutex> lock(allProcessesMutex);
                         allProcesses[pname] = process;
                     }
 
-                    //Add the process to the ready queue
+                    // Add the process to the ready queue
                     {
                         std::lock_guard<std::mutex> lock(queueMutex);
                         readyQueue.push(process);
@@ -851,9 +902,12 @@ int main()
         {
             std::string pname = input.substr(10); // Extract process name after "screen -r "
 
-            if (pname.empty()) {     // Check if process name is empty
+            if (pname.empty())
+            { // Check if process name is empty
                 std::cout << "Usage: screen -r <process name>\n> ";
-            } else {
+            }
+            else
+            {
                 std::shared_ptr<Process> process = nullptr;
 
                 { // Lock the allProcessesMutex to safely access the allProcesses map
@@ -861,14 +915,18 @@ int main()
 
                     auto it = allProcesses.find(pname);
 
-                    if (it != allProcesses.end()) {
+                    if (it != allProcesses.end())
+                    {
                         process = it->second;
                     }
                 }
 
-                if (process != nullptr) {
+                if (process != nullptr)
+                {
                     attachProcessScreen(process);
-                } else {
+                }
+                else
+                {
                     std::cout << "Process " << pname << " not found.\n> ";
                 }
             }
