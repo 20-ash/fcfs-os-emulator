@@ -36,21 +36,23 @@ inline std::string getTimestamp()
     return oss.str();
 }
 
-enum class Instruction
+enum class Instruction // defined the valid opcodes
 {
     PRINT,
     DECLARE,
     ADD,
     SUBTRACT,
     SLEEP,
-    FOR
+    FOR,
+    READ,
+    WRITE
 };
 
 // Instruction parameters and attributes
-struct Attributes
+struct Attributes // represents a single instruction line
 {
-    Instruction type;
-    std::string var1; // instructions can accept 3 args depending on type
+    Instruction type; // what opcode to execute
+    std::string var1; // an instruction line can accept 3 args depending on type
     std::string var2;
     std::string var3;
     uint16_t value = 0;
@@ -58,26 +60,37 @@ struct Attributes
 };
 
 // Process struct (name, submit time, total commands, remaining commands, assigned core, finished flag)
-struct Process
+struct Process // PCB
 {
     std::string id;
     std::string submitTime;
-     
+
+    // NOTE: atomic<> indivisible reads and writes without needing a full mutex lock
     uint64_t totalCommands = 0;
-    std::atomic<uint64_t> remainingCommands{0};
+    std::atomic<uint64_t> remainingCommands{0}; // how many top level commands are left
     std::atomic<int> assignedCore{-1};
     std::atomic<bool> isFinished{false};
     std::atomic<bool> isSleeping{false};
     std::atomic<uint8_t> sleepTicksRemaining{0};
 
+    // symbol table
     std::unordered_map<std::string, uint16_t> variables;
 
     std::vector<Attributes> instructions;
-    std::atomic<size_t> programCounter{0};
+    std::atomic<size_t> programCounter{0}; // Index of the next instruction in instructions to execute.
 
     // PRINT logs accessible through process-smi
     std::vector<std::string> logs;
     std::mutex logsMutex;
+
+    std::atomic<bool> hasAccessViolation{false}; // if READ or WRITE hits invalid address, set to true
+    std::string violationTime;                   // time a violation happened
+    uint32_t violationAddress = 0;
+
+    uint32_t memorySize = 16384; // modify to link to config
+    std::unordered_map<uint32_t, uint16_t> memory;
+
+    static constexpr size_t MAX_SYMBOL_TABLE_VARS = 32; // 2 bytes per uint16_t
 
     Process(std::string pid, std::vector<Attributes> instructionsList = {})
         : id(pid), instructions(std::move(instructionsList))
@@ -85,9 +98,36 @@ struct Process
         submitTime = getTimestamp(); // record submission time
 
         totalCommands = instructions.size(); // set total commands
-        remainingCommands = totalCommands;  // set remaining commands
+        remainingCommands = totalCommands;   // set remaining commands
     }
 
+    // Helper for parsing hex address string for READ and WRITE.
+    bool parseHexAddress(const std::string &hexStr, uint32_t &outAddr)
+    {
+        if (hexStr.size() < 3 || (hexStr.substr(0, 2) != "0x" && hexStr.substr(0, 2) != "0X"))
+            return false;
+        try
+        {
+            size_t idx = 0;
+            unsigned long val = std::stoul(hexStr, &idx, 16);
+            if (idx != hexStr.size() || val > UINT32_MAX)
+                return false;
+            outAddr = static_cast<uint32_t>(val);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    // Checker if address is inside dedicated memory space
+    bool isValidAddress(uint32_t addr) const
+    {
+        return (static_cast<uint64_t>(addr) + sizeof(uint16_t)) <= memorySize;
+    }
+
+    // check if a value/arg is a valid uint16_t number and check if in symbol table
     uint16_t evaluateArgument(const std::string &arg)
     {
         // skips empty args
@@ -96,23 +136,24 @@ struct Process
 
         // if arg is a number, return its value
         if (std::all_of(arg.begin(), arg.end(), [](unsigned char c)
-                { return std::isdigit(c); }))
+                        { return std::isdigit(c); }))
         {
             unsigned long val = std::stoul(arg);
             return static_cast<uint16_t>(std::min(val, 65535UL));
         }
 
-        // automatically declare as 0 if missing in symbol table
-        if (variables.find(arg) == variables.end())
+        auto it = variables.find(arg);
+        if (it != variables.end())
+            return it->second;
+
+        if (variables.size() < MAX_SYMBOL_TABLE_VARS)
         {
             variables[arg] = 0;
         }
-
-        // if arg != numerical, treat arg as varname in symbol table
-        return variables[arg];
+        return 0;
     }
 
-    // clamp values [0, 65535]
+    // clamp ALU or computed values [0, 65535]
     uint16_t clamp(long long val)
     {
         if (val < 0)
@@ -125,6 +166,16 @@ struct Process
     // Variable assigner to symbol table
     void setVariable(const std::string &varName, long long val)
     {
+        if (varName.empty())
+            return;
+
+        // If variable doesn't exist yet and symbol table is full, ignore instruction
+        if (variables.find(varName) == variables.end() &&
+            variables.size() >= MAX_SYMBOL_TABLE_VARS)
+        {
+            return;
+        }
+
         variables[varName] = clamp(val);
     }
 };
@@ -135,13 +186,23 @@ inline std::vector<Attributes> generateSampleInstructions(int offset, uint64_t n
     // randomized seed
     std::mt19937 rng(std::random_device{}() + offset);
 
-    std::uniform_int_distribution<int> opDist(0, 4);    // Instruction choice
+    // random generation
     std::uniform_int_distribution<int> valDist(1, 100); // Value range
     std::uniform_int_distribution<int> sleepDist(1, 5); // Sleep ticks
     std::uniform_int_distribution<int> loopDist(2, 4);  // Loop repeats
-    
+    std::uniform_int_distribution<int> opDist(0, 6);    // 0..4 existing, 5 = READ, 6 = WRITE
+    std::uniform_int_distribution<uint32_t> addrDist(0, (16384 / 2) - 1);
+
+    auto getRandomHexAddr = [&]()
+    {
+        uint32_t addr = addrDist(rng) * 2;
+        std::ostringstream oss;
+        oss << "0x" << std::hex << std::uppercase << addr;
+        return oss.str();
+    };
 
     std::vector<std::string> varNames = {"x", "y", "z", "counter"};
+    // pick from x, y, z, counter variable names
     auto getRandomVar = [&](std::mt19937 &gen)
     {
         std::uniform_int_distribution<size_t> varDist(0, varNames.size() - 1);
@@ -149,9 +210,9 @@ inline std::vector<Attributes> generateSampleInstructions(int offset, uint64_t n
     };
 
     std::vector<Attributes> instrs;
-    uint64_t numInstructions = numInstruction; 
+    uint64_t numInstructions = numInstruction; // # of instructions specified
 
-    for (uint64_t i = 0; i < numInstructions; ++i)
+    for (uint64_t i = 0; i < numInstructions; ++i) // generate n instructions and append to instrs
     {
         int opChoice = opDist(rng);
 
@@ -169,8 +230,8 @@ inline std::vector<Attributes> generateSampleInstructions(int offset, uint64_t n
             instrs.push_back({Instruction::SUBTRACT, getRandomVar(rng), getRandomVar(rng), std::to_string(valDist(rng))});
             break;
 
-        case 3: // PRINT
-            if (valDist(rng) % 2 == 0)
+        case 3:                        // PRINT
+            if (valDist(rng) % 2 == 0) // 50/50 chance of default or "value of"
             {
                 instrs.push_back({Instruction::PRINT, "Value of " + getRandomVar(rng) + ": ", getRandomVar(rng)});
             }
@@ -182,6 +243,16 @@ inline std::vector<Attributes> generateSampleInstructions(int offset, uint64_t n
 
         case 4: // SLEEP
             instrs.push_back({Instruction::SLEEP, std::to_string(sleepDist(rng))});
+            break;
+        case 5: // READ <var> <hex_addr>
+            instrs.push_back({Instruction::READ, getRandomVar(rng), getRandomHexAddr()});
+            break;
+
+        case 6: // WRITE <hex_addr> <val_or_var>
+            if (valDist(rng) % 2 == 0)
+                instrs.push_back({Instruction::WRITE, getRandomHexAddr(), std::to_string(valDist(rng))});
+            else
+                instrs.push_back({Instruction::WRITE, getRandomHexAddr(), getRandomVar(rng)});
             break;
         }
     }
