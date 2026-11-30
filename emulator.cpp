@@ -748,6 +748,102 @@ int main()
                 }
             }
         }
+        else if (input.rfind("screen -c ", 0) == 0)
+        {
+            std::string rest = trimWhitespace(input.substr(10));
+
+            // get user code from line input
+            size_t firstQuote = rest.find('"');
+            size_t lastQuote = rest.rfind('"');
+
+            if (firstQuote == std::string::npos || lastQuote == firstQuote)
+            {
+                std::cout << "invalid command\n> ";
+                continue;
+            }
+
+            if (!trimWhitespace(rest.substr(lastQuote + 1)).empty())
+            {
+                std::cout << "invalid command\n> ";
+                continue;
+            }
+
+            std::string headerPart = trimWhitespace(rest.substr(0, firstQuote));
+            std::string instrBlock = rest.substr(firstQuote + 1, lastQuote - firstQuote - 1);
+
+            // parse header
+            std::istringstream headerIss(headerPart);
+            std::string pname, memStr, extra;
+            headerIss >> pname;
+
+            if (pname.empty())
+            {
+                std::cout << "invalid command\n> ";
+                continue;
+            }
+
+            uint32_t memSize = 16384; // default mem size if omitted
+            if (headerIss >> memStr)
+            {
+                if (headerIss >> extra) // invalid args
+                {
+                    std::cout << "invalid command\n> ";
+                    continue;
+                }
+                // check if memStr is a + integer
+                if (!std::all_of(memStr.begin(), memStr.end(), [](unsigned char c)
+                                 { return std::isdigit(c); }))
+                {
+                    std::cout << "invalid command\n> ";
+                    continue;
+                }
+                unsigned long parsedMem = std::stoul(memStr);
+                if (parsedMem == 0 || parsedMem > UINT32_MAX)
+                {
+                    std::cout << "invalid command\n> ";
+                    continue;
+                }
+                memSize = static_cast<uint32_t>(parsedMem);
+            }
+
+            // Parse and validate the instructions
+            std::vector<Attributes> userInstrs;
+            if (!parseUserInstructions(instrBlock, userInstrs))
+            {
+                std::cout << "invalid command\n> ";
+                continue;
+            }
+
+            // ensure process name unique
+            bool exists = false;
+            {
+                std::lock_guard<std::mutex> lock(allProcessesMutex);
+                exists = (allProcesses.find(pname) != allProcesses.end());
+            }
+
+            if (exists)
+            {
+                std::cout << "Process " << pname << " already exists.\n> ";
+                continue;
+            }
+
+            // create process, assign mem size, queue, attach screen
+            auto process = std::make_shared<Process>(pname, std::move(userInstrs));
+            process->memorySize = memSize;
+
+            {
+                std::lock_guard<std::mutex> lock(allProcessesMutex);
+                allProcesses[pname] = process;
+            }
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                readyQueue.push(process);
+            }
+
+            queueCV.notify_all();
+            std::cout << "Process " << pname << " created successfully.\n";
+            attachProcessScreen(process);
+        }
         else if (input == "exit")
         {
             shutdownEmulator();

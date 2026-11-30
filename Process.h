@@ -92,8 +92,8 @@ struct Process // PCB
 
     static constexpr size_t MAX_SYMBOL_TABLE_VARS = 32; // 2 bytes per uint16_t
 
-    Process(std::string pid, std::vector<Attributes> instructionsList = {})
-        : id(pid), instructions(std::move(instructionsList))
+    Process(std::string pid, std::vector<Attributes> instructionsList = {}, uint32_t memSize = 16384)
+        : id(pid), instructions(std::move(instructionsList)), memorySize(memSize)
     {
         submitTime = getTimestamp(); // record submission time
 
@@ -264,4 +264,172 @@ inline std::vector<Attributes> generateSampleInstructions(int offset, uint64_t n
     instrs.push_back(outerLoop);
 
     return instrs;
+}
+
+inline std::string trimWhitespace(const std::string &s)
+{
+    size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos)
+        return "";
+    size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+inline bool parseSingleInstruction(const std::string &rawStmt, Attributes &outAttr)
+{
+    std::string stmt = trimWhitespace(rawStmt);
+    if (stmt.empty())
+        return false;
+
+    // for print instr
+    if (stmt.rfind("PRINT", 0) == 0 && (stmt.size() == 5 || stmt[5] == '(' || std::isspace(static_cast<unsigned char>(stmt[5]))))
+    {
+        size_t openParen = stmt.find('(');
+        size_t closeParen = stmt.rfind(')');
+        if (openParen == std::string::npos || closeParen == std::string::npos || closeParen < openParen)
+            return false;
+
+        std::string inner = trimWhitespace(stmt.substr(openParen + 1, closeParen - openParen - 1));
+        if (inner.empty())
+        {
+            outAttr = {Instruction::PRINT, "", ""};
+            return true;
+        }
+
+        if (inner.front() != '"')
+            return false;
+
+        size_t endQuote = inner.find('"', 1);
+        if (endQuote == std::string::npos)
+            return false;
+
+        std::string msg = inner.substr(1, endQuote - 1);
+        std::string rest = trimWhitespace(inner.substr(endQuote + 1));
+
+        if (rest.empty())
+        {
+            outAttr = {Instruction::PRINT, msg, ""};
+            return true;
+        }
+
+        if (rest.front() != '+')
+            return false;
+
+        std::string varName = trimWhitespace(rest.substr(1));
+        if (varName.empty())
+            return false;
+
+        outAttr = {Instruction::PRINT, msg, varName};
+        return true;
+    }
+
+    // tokenize based on instr
+    std::istringstream iss(stmt);
+    std::vector<std::string> tokens;
+    std::string tok;
+    while (iss >> tok)
+    {
+        tokens.push_back(tok);
+    }
+
+    if (tokens.empty())
+        return false;
+
+    const std::string &op = tokens[0];
+    if (op == "DECLARE" && tokens.size() == 3)
+    {
+        outAttr = {Instruction::DECLARE, tokens[1], tokens[2]};
+        return true;
+    }
+    if (op == "ADD" && tokens.size() == 4)
+    {
+        outAttr = {Instruction::ADD, tokens[1], tokens[2], tokens[3]};
+        return true;
+    }
+    if (op == "SUBTRACT" && tokens.size() == 4)
+    {
+        outAttr = {Instruction::SUBTRACT, tokens[1], tokens[2], tokens[3]};
+        return true;
+    }
+    if (op == "READ" && tokens.size() == 3)
+    {
+        outAttr = {Instruction::READ, tokens[1], tokens[2]};
+        return true;
+    }
+    if (op == "WRITE" && tokens.size() == 3)
+    {
+        outAttr = {Instruction::WRITE, tokens[1], tokens[2]};
+        return true;
+    }
+    if (op == "SLEEP" && tokens.size() == 2)
+    {
+        outAttr = {Instruction::SLEEP, tokens[1]};
+        return true;
+    }
+
+    return false;
+}
+
+inline bool parseUserInstructions(const std::string &rawBlock, std::vector<Attributes> &outInstrs)
+{
+    outInstrs.clear();
+
+    std::string cleaned;
+    cleaned.reserve(rawBlock.size());
+    for (size_t i = 0; i < rawBlock.size(); ++i)
+    {
+        if (rawBlock[i] == '\\' && i + 1 < rawBlock.size() && rawBlock[i + 1] == '"')
+        {
+            cleaned.push_back('"');
+            ++i;
+        }
+        else
+        {
+            cleaned.push_back(rawBlock[i]);
+        }
+    }
+
+    std::vector<std::string> statements;
+    std::string current;
+    bool inQuotes = false;
+
+    for (char c : cleaned)
+    {
+        if (c == '"')
+        {
+            inQuotes = !inQuotes;
+            current.push_back(c);
+        }
+        else if (c == ';' && !inQuotes)
+        {
+            std::string trimmed = trimWhitespace(current);
+            if (!trimmed.empty())
+                statements.push_back(trimmed);
+            current.clear();
+        }
+        else
+        {
+            current.push_back(c);
+        }
+    }
+    std::string lastTrimmed = trimWhitespace(current);
+    if (!lastTrimmed.empty())
+        statements.push_back(lastTrimmed);
+
+    // 1-50 instructions only
+    if (statements.empty() || statements.size() > 50)
+        return false;
+
+    for (const auto &stmt : statements)
+    {
+        Attributes attr;
+        if (!parseSingleInstruction(stmt, attr))
+        {
+            outInstrs.clear();
+            return false;
+        }
+        outInstrs.push_back(std::move(attr));
+    }
+
+    return true;
 }
