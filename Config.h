@@ -14,7 +14,11 @@ struct Config
     uint64_t batchProcessFreq = 1;
     uint64_t minIns = 1000;      
     uint64_t maxIns = 2000;       
-    uint64_t delaysPerExec = 0;   
+    uint64_t delaysPerExec = 0;  
+    uint64_t maxOverallMem = 16384;
+    uint64_t memPerFrame = 256;
+    uint64_t minMemPerProc = 64;
+    uint64_t maxMemPerProc = 16384; 
 };
 
 constexpr uint64_t CONFIG_MAX = 1ULL << 32; 
@@ -129,6 +133,26 @@ inline bool loadConfig(const std::string &path, Config &out, std::string &error)
             if (!assignIfInRange(cfg.delaysPerExec, 0, CONFIG_MAX, "[0, 2^32]"))
                 return false;
         }
+        else if (key == "max-overall-mem")
+        {
+            if (!assignIfInRange(cfg.maxOverallMem, 64, CONFIG_MAX, "[64, 2^32]"))
+                return false;
+        }
+        else if (key == "mem-per-frame")
+        {
+            if (!assignIfInRange(cfg.memPerFrame, 1, CONFIG_MAX, "[1, 2^32]"))
+                return false;
+        }
+        else if (key == "min-mem-per-proc")
+        {
+            if (!assignIfInRange(cfg.minMemPerProc, 64, 65536, "[64, 65536]"))
+                return false;
+        }
+        else if (key == "max-mem-per-proc")
+        {
+            if (!assignIfInRange(cfg.maxMemPerProc, 64, 65536, "[64, 65536]"))
+                return false;
+        }
         else
         {
             error = where + "unknown parameter '" + key + "'";
@@ -136,12 +160,22 @@ inline bool loadConfig(const std::string &path, Config &out, std::string &error)
         }
     }
 
-    if (cfg.minIns > cfg.maxIns)
+   if (cfg.maxOverallMem % cfg.memPerFrame != 0)
     {
-        error = "min-ins must not be greater than max-ins";
+        error = "max-overall-mem must be divisible by mem-per-frame";
         return false;
     }
 
-    out = cfg;
-    return true;
+    if (cfg.minMemPerProc > cfg.maxMemPerProc)
+    {
+        error = "min-mem-per-proc must not be greater than max-mem-per-proc";
+        return false;
+    }
+
+    if (cfg.minMemPerProc % cfg.memPerFrame != 0 ||
+        cfg.maxMemPerProc % cfg.memPerFrame != 0)
+    {
+        error = "process memory limits must be divisible by mem-per-frame";
+        return false;
+    }
 }

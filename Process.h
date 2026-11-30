@@ -1,4 +1,5 @@
 #pragma once
+
 #include <iostream>
 #include <thread>
 #include <mutex>
@@ -59,6 +60,14 @@ struct Attributes // represents a single instruction line
     std::vector<Attributes> loopedTasks; // for FOR instruction
 };
 
+// Page-table metadata for demand paging.
+struct PageTableEntry
+{
+    int frameNumber = -1;
+    bool isValid = false;
+    bool isDirty = false;
+};
+
 // Process struct (name, submit time, total commands, remaining commands, assigned core, finished flag)
 struct Process // PCB
 {
@@ -88,7 +97,7 @@ struct Process // PCB
     uint32_t violationAddress = 0;
 
     uint32_t memorySize = 16384; // modify to link to config
-    std::unordered_map<uint32_t, uint16_t> memory;
+    std::unordered_map<uint32_t, PageTableEntry> pageTable;
 
     static constexpr size_t MAX_SYMBOL_TABLE_VARS = 32; // 2 bytes per uint16_t
 

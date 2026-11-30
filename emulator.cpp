@@ -18,8 +18,12 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <cctype>
 #include "Process.h"
 #include "Config.h"
+#include "MemoryManager.h"
+
+MemoryManager memoryManager; // Shared memory manager instance
 
 std::queue<std::shared_ptr<Process>> readyQueue; // FCFS
 std::mutex queueMutex;
@@ -49,6 +53,7 @@ std::mutex coreMutex;
 const std::string PROMPT = "root:\\> ";
 
 Config config;
+
 std::atomic<bool> initialized{false};
 std::atomic<bool> generatingProcesses{false};
 std::atomic<uint64_t> cpuCycles{0};
@@ -77,15 +82,22 @@ struct MemoryStats
 
 MemoryStats getMemoryStats()
 {
-    // TODO(memory-manager): return the real memory manager counters here.
-    return {};
+    auto stats = memoryManager.getStats();
+
+    return {
+        stats.totalBytes,
+        stats.usedBytes,
+        stats.freeBytes,
+        stats.activeBytes,
+        stats.inactiveBytes,
+        stats.pagesPagedIn,
+        stats.pagesPagedOut
+    };
 }
 
 uint64_t getProcessMemoryBytes(const Process &process)
 {
-    // TODO(memory-manager): return this process's allocated/resident bytes.
-    (void)process;
-    return 0;
+    return memoryManager.getProcessResidentBytes(process);
 }
 
 std::string formatMiB(uint64_t bytes)
@@ -146,7 +158,7 @@ bool executeInstructionList(std::shared_ptr<Process> proc, int coreId, const std
 
 bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attributes &instruction, int depth)
 {
-    // 1 Clock tick; wait for the next CPU frame pass
+    // Wait for the next CPU clock tick
     uint64_t startTick = frameCounter.load();
     while (frameCounter.load() == startTick && emulatorRunning)
     {
@@ -155,11 +167,10 @@ bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attr
 
     switch (instruction.type)
     {
-    case Instruction::PRINT: // PRINT instruction
+    case Instruction::PRINT:
     {
-        std::string outputString = instruction.var1; // get var1
+        std::string outputString = instruction.var1;
 
-        // evaluate var2 if any
         if (!instruction.var2.empty())
         {
             uint16_t val = process->evaluateArgument(instruction.var2);
@@ -168,25 +179,27 @@ bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attr
 
         if (outputString.empty())
         {
-            // default message if no arg passed
             outputString = "Hello World from " + process->id + "!";
         }
+
         writePrintRecord(process, coreId, outputString);
         break;
     }
+
     case Instruction::DECLARE:
     {
-        // assign to symbol table var and value
         process->setVariable(instruction.var1, process->evaluateArgument(instruction.var2));
         break;
     }
+
     case Instruction::ADD:
     {
         uint16_t op1 = process->evaluateArgument(instruction.var2);
         uint16_t op2 = process->evaluateArgument(instruction.var3);
-        process->setVariable(instruction.var1, op1 + op2); // put result to symbol table w/ name
+        process->setVariable(instruction.var1, op1 + op2);
         break;
     }
+
     case Instruction::SUBTRACT:
     {
         uint16_t op1 = process->evaluateArgument(instruction.var2);
@@ -194,20 +207,24 @@ bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attr
         process->setVariable(instruction.var1, op1 - op2);
         break;
     }
+
     case Instruction::SLEEP:
     {
-        process->sleepTicksRemaining = static_cast<uint8_t>(process->evaluateArgument(instruction.var1));
+        process->sleepTicksRemaining = static_cast<uint8_t>(
+            process->evaluateArgument(instruction.var1));
+
         process->isSleeping = true;
         process->remainingCommands--;
         return false;
     }
+
     case Instruction::FOR:
     {
-        if (depth >= 3) // only 3 loops
+        if (depth >= 3)
         {
-            // Max loop reached, stop
             break;
         }
+
         for (uint16_t i = 0; i < instruction.value; ++i)
         {
             if (!executeInstructionList(process, coreId, instruction.loopedTasks, depth + 1))
@@ -217,34 +234,42 @@ bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attr
         }
         break;
     }
+
     case Instruction::READ:
     {
         uint32_t addr = 0;
-        if (!process->parseHexAddress(instruction.var2, addr) || !process->isValidAddress(addr))
+
+        if (!process->parseHexAddress(instruction.var2, addr) ||
+            !process->isValidAddress(addr))
         {
             process->hasAccessViolation = true;
             process->violationTime = getTimestamp();
             process->violationAddress = addr;
             process->isFinished = true;
-            return false; // exit execution
+            return false;
         }
 
-        // unint memory is 0
         uint16_t val = 0;
-        auto it = process->memory.find(addr);
-        if (it != process->memory.end())
+
+        if (!memoryManager.readWord(process, addr, val))
         {
-            val = it->second;
+            process->hasAccessViolation = true;
+            process->violationTime = getTimestamp();
+            process->violationAddress = addr;
+            process->isFinished = true;
+            return false;
         }
 
-        // Store into var1, ignored if full
         process->setVariable(instruction.var1, val);
         break;
     }
+
     case Instruction::WRITE:
     {
         uint32_t addr = 0;
-        if (!process->parseHexAddress(instruction.var1, addr) || !process->isValidAddress(addr))
+
+        if (!process->parseHexAddress(instruction.var1, addr) ||
+            !process->isValidAddress(addr))
         {
             process->hasAccessViolation = true;
             process->violationTime = getTimestamp();
@@ -254,13 +279,21 @@ bool executeInstruction(std::shared_ptr<Process> process, int coreId, const Attr
         }
 
         uint16_t val = process->evaluateArgument(instruction.var2);
-        process->memory[addr] = val;
+
+        if (!memoryManager.writeWord(process, addr, val))
+        {
+            process->hasAccessViolation = true;
+            process->violationTime = getTimestamp();
+            process->violationAddress = addr;
+            process->isFinished = true;
+            return false;
+        }
+
         break;
     }
-    }
+    } // IMPORTANT: closes the switch statement
 
     process->remainingCommands--;
-
     return true;
 }
 
@@ -301,6 +334,7 @@ void cpuTickThread()
 
             auto instrs = generateSampleInstructions(processCounter.load(), numInstructions);
             auto proc = std::make_shared<Process>(name.str(), instrs);
+            memoryManager.registerProcess(proc);
 
             // Add to allProcesses map
             {
@@ -344,6 +378,8 @@ void workerThread(int coreId)
             bool isSleep = false;
             uint64_t quantumUsed = 0;
 
+            memoryManager.restoreContext(currentProc);
+
             while (currentProc->programCounter < currentProc->instructions.size())
             {
                 const auto &instr = currentProc->instructions[currentProc->programCounter];
@@ -370,15 +406,20 @@ void workerThread(int coreId)
                 }
             }
 
-            // Only mark finished if the program counter actually reached the end
             bool reallyFinished = currentProc->hasAccessViolation ||
-                                  (currentProc->programCounter >= currentProc->instructions.size());
+                      (currentProc->programCounter >= currentProc->instructions.size());
+
+            // Save context if process is not finished
+            if (!reallyFinished)
+            {
+                memoryManager.saveContext(currentProc);
+            }
 
             if (reallyFinished)
             {
                 currentProc->isFinished = true;
                 currentProc->variables.clear();
-                currentProc->memory.clear();
+                memoryManager.releaseProcess(currentProc);
             }
 
             // Remove process from runningList
@@ -768,7 +809,6 @@ void attachProcessScreen(std::shared_ptr<Process> process)
 
 int main()
 {
-
     std::cout << "Welcome to CSOPESY Emulator!\n";
     std::cout << "Developers:\n Bactong, Gabrielle Joei V.\n Lee, Ashley Fiona S. \n Lobo, Shirley Marie A. \n Roldan, Beatrice C.";
     std::cout << "Last updated: 11-02-2026\n\n";
@@ -790,6 +830,12 @@ int main()
             }
             else
             {
+                // Initialize memory manager
+               if (!memoryManager.initialize(config.maxOverallMem, config.memPerFrame))
+                {
+                    std::cout << "Failed to initialize memory manager.\n> ";
+                    continue;
+                }
                 if (workers.empty())
                 {
                     coreAssignments.assign(config.numCpu, nullptr);
@@ -876,6 +922,7 @@ int main()
                     // Create the process using the name entered by the user
                     auto instrs = generateSampleInstructions(processNumber, numInstructions);
                     auto process = std::make_shared<Process>(pname, instrs);
+                    memoryManager.registerProcess(process);
 
                     // Store the process in allProcesses
                     {
@@ -1013,6 +1060,7 @@ int main()
             // create process, assign mem size, queue, attach screen
             auto process = std::make_shared<Process>(pname, std::move(userInstrs));
             process->memorySize = memSize;
+            memoryManager.registerProcess(process);
 
             {
                 std::lock_guard<std::mutex> lock(allProcessesMutex);
