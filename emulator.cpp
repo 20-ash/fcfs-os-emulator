@@ -56,6 +56,46 @@ std::atomic<uint64_t> frameCounter{0};
 std::atomic<int> processCounter{0};
 std::atomic<uint64_t> nextProcessTick{0};
 
+// Aggregate CPU accounting. Ticks are counted per configured CPU core.
+std::atomic<uint64_t> cpuIdleTicks{0};
+std::atomic<uint64_t> cpuActiveTicks{0};
+std::atomic<uint64_t> cpuTotalTicks{0};
+
+// Memory-manager integration points. The memory-management work owned by the
+// other contributors can replace these stub values without changing either
+// command's output or command handling.
+struct MemoryStats
+{
+    uint64_t totalBytes = 0;
+    uint64_t usedBytes = 0;
+    uint64_t freeBytes = 0;
+    uint64_t activeBytes = 0;
+    uint64_t inactiveBytes = 0;
+    uint64_t pagesPagedIn = 0;
+    uint64_t pagesPagedOut = 0;
+};
+
+MemoryStats getMemoryStats()
+{
+    // TODO(memory-manager): return the real memory manager counters here.
+    return {};
+}
+
+uint64_t getProcessMemoryBytes(const Process &process)
+{
+    // TODO(memory-manager): return this process's allocated/resident bytes.
+    (void)process;
+    return 0;
+}
+
+std::string formatMiB(uint64_t bytes)
+{
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2)
+        << (static_cast<double>(bytes) / (1024.0 * 1024.0));
+    return out.str();
+}
+
 std::vector<std::thread> workers;
 std::thread schedulerThreadHandle;
 std::thread cpuTickThreadHandle;
@@ -232,6 +272,19 @@ void cpuTickThread()
         uint64_t tick = ++cpuCycles;
         frameCounter = tick;
 
+        // Count one CPU tick for each configured core on every scheduler tick.
+        uint64_t busyCores = 0;
+        {
+            std::lock_guard<std::mutex> lock(coreMutex);
+            for (const auto &core : coreAssignments)
+                if (core != nullptr)
+                    ++busyCores;
+        }
+        const uint64_t totalCores = coreAssignments.size();
+        cpuTotalTicks.fetch_add(totalCores);
+        cpuActiveTicks.fetch_add(busyCores);
+        cpuIdleTicks.fetch_add(totalCores - busyCores);
+
         // scheduler-start batch generation: every config.batchProcessFreq ticks
         if (generatingProcesses && config.batchProcessFreq > 0 &&
             tick >= nextProcessTick)
@@ -354,9 +407,13 @@ void workerThread(int coreId)
                 queueCV.notify_all();
             }
 
-            // Free assigned core
+            // Free the process from its assigned core.
+            // Reset assignedCore before marking the core as available so
+            // process-smi/screen -ls cannot report a preempted or sleeping
+            // process as still running on this core.
             {
                 std::lock_guard<std::mutex> lock(coreMutex);
+                currentProc->assignedCore = -1;
                 coreAssignments[coreId] = nullptr;
             }
             queueCV.notify_all();
@@ -522,6 +579,122 @@ std::string generateSystemReport()
     return oss.str();
 }
 
+void cmdProcessSmi()
+{
+    const MemoryStats memory = getMemoryStats();
+
+    uint64_t busyCores = 0;
+    uint64_t totalCores = 0;
+    {
+        std::lock_guard<std::mutex> lock(coreMutex);
+        totalCores = coreAssignments.size();
+        for (const auto &core : coreAssignments)
+            if (core != nullptr)
+                ++busyCores;
+    }
+
+    const double cpuUtilization = totalCores == 0
+        ? 0.0
+        : (100.0 * static_cast<double>(busyCores) / totalCores);
+    const double memoryUtilization = memory.totalBytes == 0
+        ? 0.0
+        : (100.0 * static_cast<double>(memory.usedBytes) / memory.totalBytes);
+
+    std::cout << "\n+------------------------------------------------------+\n";
+    std::cout << "|                 CSOPESY PROCESS-SMI                  |\n";
+    std::cout << "+------------------------------------------------------+\n";
+    std::cout << "CPU Utilization:       " << std::fixed << std::setprecision(2)
+              << cpuUtilization << "% (" << busyCores << "/" << totalCores
+              << " cores)\n";
+    std::cout << "Memory Usage:          " << formatMiB(memory.usedBytes)
+              << " MiB / " << formatMiB(memory.totalBytes) << " MiB\n";
+    std::cout << "Memory Utilization:    " << std::fixed << std::setprecision(2)
+              << memoryUtilization << "%\n";
+    std::cout << "Memory Available:      " << formatMiB(memory.freeBytes) << " MiB\n";
+    std::cout << "+------------------------------------------------------+\n";
+    std::cout << "Running processes and memory usage:\n";
+    std::cout << std::left << std::setw(22) << "Process name"
+              << std::right << std::setw(14) << "Memory (MiB)"
+              << "   Status\n";
+    std::cout << "--------------------------------------------------------\n";
+
+    bool foundProcess = false;
+    {
+        std::lock_guard<std::mutex> lock(allProcessesMutex);
+        for (const auto &entry : allProcesses)
+        {
+            const auto &process = entry.second;
+            if (process->isFinished.load())
+                continue;
+
+            foundProcess = true;
+            std::string status;
+            if (process->isSleeping.load())
+                status = "Sleeping";
+            else if (process->assignedCore.load() >= 0)
+                status = "Running (Core " + std::to_string(process->assignedCore.load()) + ")";
+            else
+                status = "Ready";
+
+            std::cout << std::left << std::setw(22) << process->id
+                      << std::right << std::setw(14)
+                      << formatMiB(getProcessMemoryBytes(*process))
+                      << "   " << status << "\n";
+        }
+    }
+
+    if (!foundProcess)
+        std::cout << "No active processes.\n";
+
+    std::cout << "+------------------------------------------------------+\n";
+}
+
+void cmdVmstat()
+{
+    const MemoryStats memory = getMemoryStats();
+    const uint64_t totalTicks = cpuTotalTicks.load();
+    const uint64_t activeTicks = cpuActiveTicks.load();
+    const uint64_t idleTicks = cpuIdleTicks.load();
+
+    uint64_t activeProcesses = 0;
+    uint64_t inactiveProcesses = 0;
+    uint64_t sleepingProcesses = 0;
+    {
+        std::lock_guard<std::mutex> lock(allProcessesMutex);
+        for (const auto &entry : allProcesses)
+        {
+            const auto &process = entry.second;
+            if (process->isFinished.load())
+                ++inactiveProcesses;
+            else
+            {
+                ++activeProcesses;
+                if (process->isSleeping.load())
+                    ++sleepingProcesses;
+            }
+        }
+    }
+
+    std::cout << "\n---------------------- VMSTAT -------------------------\n";
+    std::cout << std::left << std::setw(28) << "Active processes" << activeProcesses << "\n";
+    std::cout << std::left << std::setw(28) << "Inactive processes" << inactiveProcesses << "\n";
+    std::cout << std::left << std::setw(28) << "Sleeping processes" << sleepingProcesses << "\n";
+    std::cout << "--------------------------------------------------------\n";
+    std::cout << std::left << std::setw(28) << "Total memory (bytes)" << memory.totalBytes << "\n";
+    std::cout << std::left << std::setw(28) << "Used memory (bytes)" << memory.usedBytes << "\n";
+    std::cout << std::left << std::setw(28) << "Free memory (bytes)" << memory.freeBytes << "\n";
+    std::cout << std::left << std::setw(28) << "Active memory (bytes)" << memory.activeBytes << "\n";
+    std::cout << std::left << std::setw(28) << "Inactive memory (bytes)" << memory.inactiveBytes << "\n";
+    std::cout << "--------------------------------------------------------\n";
+    std::cout << std::left << std::setw(28) << "Idle CPU ticks" << idleTicks << "\n";
+    std::cout << std::left << std::setw(28) << "Active CPU ticks" << activeTicks << "\n";
+    std::cout << std::left << std::setw(28) << "Total CPU ticks" << totalTicks << "\n";
+    std::cout << "--------------------------------------------------------\n";
+    std::cout << std::left << std::setw(28) << "Num paged in" << memory.pagesPagedIn << "\n";
+    std::cout << std::left << std::setw(28) << "Num paged out" << memory.pagesPagedOut << "\n";
+    std::cout << "--------------------------------------------------------\n";
+}
+
 void cmdScreenLs()
 {
     std::cout << generateSystemReport() << PROMPT;
@@ -648,6 +821,16 @@ int main()
         {
             generatingProcesses = false;
             std::cout << "Scheduler stopped.\n> ";
+        }
+        else if (input == "process-smi")
+        {
+            cmdProcessSmi();
+            std::cout << PROMPT;
+        }
+        else if (input == "vmstat")
+        {
+            cmdVmstat();
+            std::cout << PROMPT;
         }
         else if (input == "screen -ls")
         {
@@ -851,7 +1034,7 @@ int main()
         }
         else
         {
-            std::cout << "Available commands: initialize | screen -s <name> | screen -r <name> | screen -ls | scheduler-start | scheduler-stop | report-util | exit\n> ";
+            std::cout << "Available commands: initialize | screen -s <name> | screen -r <name> | screen -ls | process-smi | vmstat | scheduler-start | scheduler-stop | report-util | exit\n> ";
         }
     }
 
