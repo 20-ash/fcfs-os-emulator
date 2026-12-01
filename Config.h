@@ -178,4 +178,6 @@ inline bool loadConfig(const std::string &path, Config &out, std::string &error)
         error = "process memory limits must be divisible by mem-per-frame";
         return false;
     }
+    out = cfg;
+    return true;
 }
